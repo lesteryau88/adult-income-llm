@@ -1,0 +1,290 @@
+# =============================================================================
+# Adult Income Capstone - Training & Interface Configuration
+# =============================================================================
+# This file is the single source of truth for the feature schema. The training
+# pipeline, the pydantic validator, and the LLM extraction prompt all read from
+# here so they cannot drift apart.
+# =============================================================================
+
+project:
+  name: adult-income-llm
+  seed: 42
+
+# -----------------------------------------------------------------------------
+# Data
+# -----------------------------------------------------------------------------
+data:
+  # Raw UCI archive (adult.zip). Neither file has a header row.
+  train_path: data/raw/adult.data     # 32,561 rows, 24.08% positive
+  test_path: data/raw/adult.test      # 16,281 rows, 23.62% positive
+  names_path: data/raw/adult.names
+  source_url: https://archive.ics.uci.edu/dataset/2/adult
+
+  # Column names, in file order. Supplied manually because header=None.
+  columns:
+    [age, workclass, fnlwgt, education, education_num, marital_status,
+     occupation, relationship, race, sex, capital_gain, capital_loss,
+     hours_per_week, native_country, income]
+
+  # --- Format traps in the raw archive ------------------------------------
+  # 1. adult.test line 1 is a stray "|1x3 Cross validator" string.
+  test_skiprows: 1
+  # 2. Test labels carry a trailing period ("<=50K." not "<=50K"). Left
+  #    unstripped, train+test yields FOUR target classes and test metrics
+  #    become meaningless.
+  strip_target_period: true
+  # 3. Every value has a leading space, so " Private" != "Private".
+  skipinitialspace: true
+  # 4. Missing values are a literal "?" string, not empty cells. Without
+  #    this the imputer never fires and "?" becomes a valid category.
+  na_values: ["?"]
+  # ------------------------------------------------------------------------
+
+  target: income
+  positive_class: ">50K"
+
+  # Use the archive's designated split rather than re-splitting: it is the
+  # standard benchmark, so results are comparable to published numbers.
+  use_provided_split: true
+  val_size: 0.15                  # carved out of adult.data only
+  stratify: true
+  drop_exact_duplicates: true     # 24 in the training file
+
+  # Missing values appear only in these three columns (7.37% of train rows).
+  expected_na_columns: [workclass, occupation, native_country]
+
+# -----------------------------------------------------------------------------
+# Feature schema
+# -----------------------------------------------------------------------------
+features:
+
+  # --- Columns dropped, with justification (cite these in the README) ---------
+  drop:
+    - fnlwgt          # census sampling weight, not a person-level attribute
+    - education       # redundant: identical information to education_num
+    - relationship    # collinear with marital_status + sex (Husband/Wife leakage)
+    - native_country  # 41 levels, 90% United-States; bucketed below instead
+
+  # Race and sex are trained in runs 1-4 and dropped in run 5 for the fairness
+  # comparison. If run 5 is competitive, deploy it: the interface then never has
+  # to ask a user their race or sex.
+  sensitive:
+    - race
+    - sex
+
+  numeric:
+    - age
+    - education_num
+    - capital_gain
+    - capital_loss
+    - hours_per_week
+
+  categorical:
+    - workclass
+    - marital_status
+    - occupation
+    - race
+    - sex
+
+  # Bucket native_country to a binary flag rather than one-hot encoding 41 levels
+  engineered:
+    native_country_us:
+      source: native_country
+      rule: binary_equals
+      value: United-States
+
+  # education (string) -> education_num (ordinal). Defined here so the LLM can
+  # extract a human-readable label and the pipeline does the numeric mapping.
+  ordinal_maps:
+    education:
+      Preschool: 1
+      1st-4th: 2
+      5th-6th: 3
+      7th-8th: 4
+      9th: 5
+      10th: 6
+      11th: 7
+      12th: 8
+      HS-grad: 9
+      Some-college: 10
+      Assoc-voc: 11
+      Assoc-acdm: 12
+      Bachelors: 13
+      Masters: 14
+      Prof-school: 15
+      Doctorate: 16
+
+  # Legal values. The extraction prompt renders these verbatim, so the LLM can
+  # only ever emit a category the encoder has actually seen.
+  categories:
+    workclass:
+      [Private, Self-emp-not-inc, Self-emp-inc, Federal-gov, Local-gov,
+       State-gov, Without-pay, Never-worked]
+    marital_status:
+      [Married-civ-spouse, Divorced, Never-married, Separated, Widowed,
+       Married-spouse-absent, Married-AF-spouse]
+    occupation:
+      [Tech-support, Craft-repair, Other-service, Sales, Exec-managerial,
+       Prof-specialty, Handlers-cleaners, Machine-op-inspct, Adm-clerical,
+       Farming-fishing, Transport-moving, Priv-house-serv, Protective-serv,
+       Armed-Forces]
+    race:
+      [White, Black, Asian-Pac-Islander, Amer-Indian-Eskimo, Other]
+    sex:
+      [Male, Female]
+
+  # Plausible ranges. Used by the pydantic validator to reject nonsense before
+  # it reaches the model (e.g. a parsed age of 250).
+  ranges:
+    age: [17, 90]
+    education_num: [1, 16]
+    capital_gain: [0, 99999]
+    capital_loss: [0, 4356]
+    hours_per_week: [1, 99]
+
+# -----------------------------------------------------------------------------
+# Preprocessing
+# -----------------------------------------------------------------------------
+preprocessing:
+  numeric_imputer: median
+  categorical_imputer: most_frequent
+  scaler: standard                # applied to numeric only
+  encoder: onehot
+  handle_unknown: infrequent_if_exist
+  min_frequency: 0.01             # collapse rare categories into "infrequent"
+  # Everything above is assembled into a single sklearn Pipeline and pickled
+  # WITH the estimator. Never save the scaler separately - that is how train/
+  # serve skew gets in.
+
+# -----------------------------------------------------------------------------
+# MLflow
+# -----------------------------------------------------------------------------
+mlflow:
+  # MLflow 3.x refuses the old ./mlruns file store outright, and the model
+  # registry never supported it. SQLite is the smallest thing that works and
+  # gives you `models:/name/Production` URIs for the serving path.
+  tracking_uri: sqlite:///mlflow.db
+  artifact_location: ./mlartifacts
+  experiment_name: adult-income-capstone
+  registered_model_name: adult-income-classifier
+  log_input_example: true
+  log_signature: true
+
+# -----------------------------------------------------------------------------
+# Experiment runs (>= 5 meaningfully different configurations)
+# -----------------------------------------------------------------------------
+runs:
+
+  - name: 01_baseline_logreg
+    estimator: logistic_regression
+    drop_sensitive: false
+    params:
+      C: 1.0
+      max_iter: 1000
+      class_weight: balanced
+      solver: lbfgs
+
+  - name: 02_random_forest
+    estimator: random_forest
+    drop_sensitive: false
+    params:
+      n_estimators: 300
+      max_depth: 12
+      min_samples_leaf: 5
+      class_weight: balanced_subsample
+      n_jobs: -1
+
+  - name: 03_xgboost_default
+    estimator: xgboost
+    drop_sensitive: false
+    params:
+      n_estimators: 300
+      max_depth: 6
+      learning_rate: 0.1
+      eval_metric: auc
+
+  - name: 04_xgboost_tuned
+    estimator: xgboost
+    drop_sensitive: false
+    params:
+      n_estimators: 800
+      max_depth: 5
+      learning_rate: 0.05
+      subsample: 0.8
+      colsample_bytree: 0.8
+      min_child_weight: 3
+      reg_lambda: 2.0
+      scale_pos_weight: 3.0       # ~24% positive class
+      eval_metric: auc
+
+  # Same hyperparameters as run 04, race and sex removed. The metric delta
+  # between 04 and 05 IS the fairness finding - report it in the README.
+  - name: 05_xgboost_no_sensitive
+    estimator: xgboost
+    drop_sensitive: true
+    params:
+      n_estimators: 800
+      max_depth: 5
+      learning_rate: 0.05
+      subsample: 0.8
+      colsample_bytree: 0.8
+      min_child_weight: 3
+      reg_lambda: 2.0
+      scale_pos_weight: 3.0
+      eval_metric: auc
+
+# -----------------------------------------------------------------------------
+# Evaluation
+# -----------------------------------------------------------------------------
+evaluation:
+  metrics: [accuracy, precision, recall, f1, roc_auc]
+  primary_metric: roc_auc         # NOT accuracy: 76% is achievable by predicting
+                                  # "<=50K" for everyone
+  greater_is_better: true
+  min_auc_threshold: 0.85         # asserted in tests/test_model.py
+  log_confusion_matrix: true
+  log_roc_curve: true
+
+# -----------------------------------------------------------------------------
+# LLM interface
+# -----------------------------------------------------------------------------
+interface:
+  # MLflow 3.x alias syntax is name@alias, not name/stage. The served model
+  # is run 05 (no race/sex) - see README for why the top-ranked run is not
+  # the deployed one.
+  model_uri: models:/adult-income-classifier@Production
+
+  # The user must supply these before any prediction is attempted.
+  required:
+    - age
+    - workclass
+    - education
+    - marital_status
+    - occupation
+    - hours_per_week
+
+  # ~91% of rows have zero capital gain/loss, so defaulting is far friendlier
+  # than interrogating the user about investment income.
+  optional_defaults:
+    capital_gain: 0
+    capital_loss: 0
+    native_country_us: 1
+
+  explanation:
+    top_n_features: 4             # SHAP contributions surfaced to the LLM
+    probability_precision: 2
+
+  llm:
+    provider: nebius              # or: openai | anthropic | huggingface
+    model: ${LLM_MODEL}           # resolved from environment
+    api_key_env: LLM_API_KEY      # never hardcode; see .env.example
+    base_url_env: LLM_BASE_URL
+    extraction:
+      temperature: 0.0            # deterministic parsing
+      max_tokens: 600
+      response_format: json_object
+    explanation:
+      temperature: 0.4            # some warmth in the prose
+      max_tokens: 500
+  timeout_seconds: 30
+  max_retries: 2

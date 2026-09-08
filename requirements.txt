@@ -1,0 +1,25 @@
+# Pinned to the versions this project was built and tested against.
+# Regenerate with: pip freeze | grep -iE "^(pkg1|pkg2|...)=="
+
+# --- data & modelling ---
+numpy==2.4.4
+pandas==2.3.3
+scikit-learn==1.8.0
+xgboost==3.4.1
+shap==0.52.0
+
+# --- experiment tracking ---
+# 3.x refuses the ./mlruns file store; config.yaml uses a SQLite backend.
+mlflow==3.15.1
+
+# --- interface ---
+streamlit==1.62.0
+httpx==0.28.1
+pydantic==2.13.4
+
+# --- config & plotting ---
+PyYAML==6.0.3
+matplotlib==3.10.8
+
+# --- testing ---
+pytest==9.1.1
