@@ -42,7 +42,7 @@ the user never fills in a form.
 ### 1. Install
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/lesteryau88/adult-income-llm.git
 cd adult-income-llm
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
@@ -331,7 +331,7 @@ pytest tests/ -v
 ### The LLM is mocked
 
 Tests that hit a live API cost money, need a secret in CI, and flake on rate
-limits — and "all tests pass" is a graded requirement. The suite was verified
+limits — and the suite has to run anywhere, including CI. The suite was verified
 to pass with proxies pointed at a dead port and no `LLM_API_KEY` in the
 environment.
 
@@ -393,7 +393,7 @@ No hyperparameter is hardcoded in `train.py`; every one is read from
 
 **Write the tests before the LLM layer.** I built the validation logic first
 because `test_interface.py` needed something to test, and that ordering forced
-the design: every edge case the brief names turned out to be a pure function of
+the design: every edge case the interface has to handle turned out to be a pure function of
 `(extracted JSON, config)`. The LLM collapsed to `client.complete(prompt) -> str`,
 which is trivially mockable. Had I written `app.py` first, the validation would
 have ended up tangled inside the API call and I'd have needed a live key to
